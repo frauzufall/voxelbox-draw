@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>VoxelBox – draw &amp; turn</title>
+<style>
+	* { box-sizing: border-box; }
+	body { margin: 0; padding: 12px; background: #111; color: #eee; font-family: sans-serif;
+	       display: flex; flex-direction: column; align-items: center; gap: 12px;
+	       overscroll-behavior: none; }
+	#pad { width: min(100%, 70vh, 520px); aspect-ratio: 1; background: #000; border: 2px solid #444;
+	       touch-action: none; }
+	.row { display: flex; align-items: center; gap: 10px; width: min(100%, 520px); }
+	.row label { width: 80px; }
+	.row input[type=range] { flex: 1; }
+	#preview { width: 120px; height: 120px; background: #000; border: 1px solid #333; }
+	#status { min-height: 1.4em; text-align: center; }
+	button { font-size: 1.1em; padding: 10px 16px; background: #333; color: #eee; border: 1px solid #666;
+	         border-radius: 6px; }
+	button.on { background: #06c; }
+	details.row { flex-direction: column; align-items: stretch; } summary { cursor: pointer; }
+	input[type=text], select { flex: 1; min-width: 0; padding: 8px; background: #222; color: #eee; border: 1px solid #555; border-radius: 4px; }
+	input[type=color] { width: 60px; height: 40px; border: none; background: none; }
+</style>
+</head>
+<body>
+	<div id="status">connecting…</div>
+	<div id="serverMsg" style="color:#fb6;min-height:1.2em;text-align:center;font-size:.9em;word-break:break-word"></div>
+	<canvas id="preview" width="240" height="240"></canvas>
+	<canvas id="pad" width="400" height="400"></canvas>
+	<div class="row">
+		<button id="clear">Clear</button>
+		<button id="undo">Undo</button>
+		<button id="fill" class="on">Fill</button>
+		<input type="color" id="color" value="#ff5000">
+	</div>
+	<div class="row"><label>Speed</label><input type="range" id="speed" min="-1" max="1" step="0.05" value="0.5"></div>
+	<div class="row"><label>Thickness</label><input type="range" id="thickness" min="1" max="4" step="1" value="2"></div>
+	<details class="row" id="settings"><summary>Connection</summary>
+		<div class="row"><label>Address</label><input type="text" id="host" placeholder="box.example.org:5005" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+		<div class="row"><label>Format</label><select id="format"><option value="raw">raw (24000 bytes)</option><option value="frame">FRAME\n + bytes</option><option value="frame2">FRAME, then bytes</option></select></div>
+		<div class="row"><button id="connect">Connect</button></div>
+	</details>
+
+<script>
+const MASK = 40;                       
+const pad = document.getElementById('pad');
+const ctx = pad.getContext('2d');
+const S = pad.width;
+let strokes = [];                      // arrays of [x, y] in canvas pixels
+let current = null;
+let fill = true;
+
+function trace(c, pts, close) {
+	c.beginPath();
+	pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]));
+	if (close) c.closePath();
+}
+
+// Draws all strokes onto a context of size s x s (same code for display and bitmap).
+function paint(c, s, color) {
+	const k = s / S;
+	c.save();
+	c.scale(k, k);
+	c.fillStyle = c.strokeStyle = color;
+	c.lineWidth = S / 20 * 1.2;        // ~1.2 voxel wide
+	c.lineCap = c.lineJoin = 'round';
+	for (const pts of strokes.concat(current ? [current] : [])) {
+		if (pts.length < 2) { c.beginPath(); c.arc(pts[0][0], pts[0][1], c.lineWidth / 2, 0, 7); c.fill(); continue; }
+		if (fill) { trace(c, pts, true); c.fill(); }
+		trace(c, pts, false); c.stroke();
+	}
+	c.restore();
+}
+
+function redraw() {
+	ctx.clearRect(0, 0, S, S);
+	ctx.strokeStyle = '#222'; ctx.lineWidth = 1;
+	for (let i = 0; i <= 20; i++) {    // voxel grid
+		const p = i * S / 20;
+		ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, S); ctx.moveTo(0, p); ctx.lineTo(S, p); ctx.stroke();
+	}
+	ctx.strokeStyle = '#555';          // rotation centre
+	ctx.beginPath(); ctx.moveTo(S / 2 - 12, S / 2); ctx.lineTo(S / 2 + 12, S / 2);
+	ctx.moveTo(S / 2, S / 2 - 12); ctx.lineTo(S / 2, S / 2 + 12); ctx.stroke();
+	paint(ctx, S, color.value);
+}
+
+const off = document.createElement('canvas');
+off.width = off.height = MASK;
+function bitmap() {
+	const c = off.getContext('2d', { willReadFrequently: true });
+	c.clearRect(0, 0, MASK, MASK);
+	paint(c, MASK, '#fff');
+	const px = c.getImageData(0, 0, MASK, MASK).data;
+	const mask = [];
+	for (let i = 0; i < MASK * MASK; i++) mask.push(px[i * 4 + 3] > 100 ? 1 : 0);
+	return mask;
+}
+
+function hexToRgb(h) { return [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16)); }
+
+// ---- connection. Address and format come from the URL (?host=box.example.org:5005&format=raw)
+// or from the fields below (remembered in this browser). No address = not connected.
+//   host:   host:port, ws://... or wss://...  (bare host:port uses wss:// on https pages, except localhost)
+//   format: raw    (default) each message is binary: exactly the 24000 bytes (R,G,B per voxel)
+//           frame  one binary message: the text "FRAME\n" followed by the 24000 bytes
+//           frame2 a text message FRAME, then a binary message with the 24000 bytes
+const status = document.getElementById('status'), serverMsg = document.getElementById('serverMsg');
+const hostEl = document.getElementById('host'), formatEl = document.getElementById('format');
+const params = new URLSearchParams(location.search);
+const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+                set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} } };
+const DEFAULT_HOST = '';              // optional: set the box address here so a plain link works, e.g. 'wss://box.example.org:5007'
+hostEl.value = params.get('host') || store.get('vbHost') || DEFAULT_HOST;
+formatEl.value = params.get('format') || store.get('vbFormat') || 'raw';
+
+function wsUrl(h) {
+	h = h.trim();
+	if (!h) return null;
+	if (!/^wss?:\/\//.test(h)) {
+		const local = /^(localhost|127\.|\[::1\])/.test(h);
+		h = (location.protocol === 'https:' && !local ? 'wss://' : 'ws://') + h;
+	}
+	return h;
+}
+const TAG = new TextEncoder().encode('FRAME\n');
+function sendFrame(frame) {
+	if (formatEl.value === 'frame') {
+		const m = new Uint8Array(TAG.length + frame.length);
+		m.set(TAG); m.set(frame, TAG.length);
+		ws.send(m);
+	} else {
+		if (formatEl.value === 'frame2') ws.send('FRAME\n');
+		ws.send(frame);
+	}
+}
+// Give up after MAX_TRIES failed attempts in a row (so we do not hammer the server); the Connect
+// button tries again. A connection counts as failed if it never opens or drops within STABLE_MS.
+const MAX_TRIES = 5, STABLE_MS = 10000;
+let ws = null, fails = 0, session = 0;
+function connect() {
+	const my = ++session;                 // a newer connect() makes the old one stop retrying
+	if (ws) { ws.onclose = null; ws.close(); ws = null; }
+	const url = wsUrl(hostEl.value);
+	if (!url) { status.textContent = 'Enter the VoxelBox address below to connect'; return; }
+	if (location.protocol === 'https:' && url.startsWith('ws://') && !/^ws:\/\/(localhost|127\.|\[::1\])/.test(url))
+		status.textContent = 'This page is https, the browser will block ' + url + ' \u2013 use wss://';
+	else status.textContent = 'connecting to ' + url + ' \u2026';
+	const sock = ws = new WebSocket(url);
+	sock.binaryType = 'arraybuffer';
+	let openedAt = 0;
+	sock.onopen = () => { openedAt = performance.now(); status.textContent = 'connected to ' + url; };
+	let sent = 0;
+	sock.sendCount = () => sent++;
+	sock.onclose = e => {
+		if (my !== session) return;
+		console.log('closed', e.code, e.reason, 'after', sent, 'frames sent, format', formatEl.value);
+		if (openedAt && performance.now() - openedAt >= STABLE_MS) fails = 0;   // it was a healthy connection
+		fails++;
+		const what = 'closed (code ' + e.code + (e.reason ? ', ' + e.reason : '') + ') after ' + sent +
+			' frames, format ' + formatEl.value;
+		if (fails >= MAX_TRIES) {
+			status.textContent = what + ' \u2013 gave up after ' + fails + ' tries, press Connect to try again';
+			return;
+		}
+		const wait = Math.min(1000 * 2 ** (fails - 1), 15000);                  // 1s, 2s, 4s, 8s
+		status.textContent = what + ' \u2013 retry ' + fails + '/' + (MAX_TRIES - 1) + ' in ' + wait / 1000 + 's';
+		setTimeout(() => { if (my === session) connect(); }, wait);
+	};
+	sock.onmessage = e => {               // anything the box says back (errors, hello, acks)
+		const t = typeof e.data === 'string' ? e.data : '[binary ' + e.data.byteLength + ' bytes]';
+		console.log('server says:', t);
+		serverMsg.textContent = 'server: ' + t.slice(0, 300);
+	};
+	sock.onerror = () => sock.close();
+}
+document.getElementById('connect').onclick = () => {
+	store.set('vbHost', hostEl.value); store.set('vbFormat', formatEl.value);
+	const q = new URLSearchParams(); if (hostEl.value) q.set('host', hostEl.value); q.set('format', formatEl.value);
+	try { history.replaceState(null, '', '?' + q); } catch (e) {}   // so the address bar link can be shared
+	fails = 0; connect();
+};
+connect();
+
+// ---- rendering: same maths as draw_and_turn.py (turn the bitmap around the vertical axis)
+const N = 20;
+let mask = new Uint8Array(MASK * MASK);
+let angle = 0, rgb = [255, 80, 0], hasShape = false, sentBlank = true;
+
+function render() {
+	const data = new Uint8Array(N * N * N * 3);
+	const c = (N - 1) / 2, cos = Math.cos(angle), sin = Math.sin(angle);
+	const half = Math.max(+thickness.value, 1) / 2;
+	for (let z = 0; z < N; z++) {
+		const dz = z - c;
+		for (let x = 0; x < N; x++) {
+			const dx = x - c;
+			if (Math.abs(-dx * sin + dz * cos) > half) continue;
+			const col = Math.floor((dx * cos + dz * sin + N / 2) / N * MASK);
+			if (col < 0 || col >= MASK) continue;
+			for (let y = 0; y < N; y++) {
+				const row = Math.floor((N / 2 - (c - y)) / N * MASK);
+				if (row >= 0 && row < MASK && mask[row * MASK + col]) {
+					const i = z * 1200 + y * 60 + x * 3;
+					data[i] = rgb[0]; data[i + 1] = rgb[1]; data[i + 2] = rgb[2];
+				}
+			}
+		}
+	}
+	return data;
+}
+
+const pv = document.getElementById('preview').getContext('2d');
+function preview(data) {              // simple 3D dot view, slightly from above
+	pv.clearRect(0, 0, 240, 240);
+	const ca = Math.cos(0.5), sa = Math.sin(0.5), c = (N - 1) / 2;
+	for (let z = N - 1; z >= 0; z--) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+		const i = z * 1200 + y * 60 + x * 3;
+		if (!(data[i] | data[i + 1] | data[i + 2])) continue;
+		const px = 120 + (x - c) * 9, py = 120 - ((c - y) * ca + (z - c) * sa) * 9;
+		pv.fillStyle = `rgb(${data[i]},${data[i + 1]},${data[i + 2]})`;
+		pv.fillRect(px - 3, py - 3, 6, 6);
+	}
+}
+
+let last = performance.now();
+setInterval(() => {
+	const now = performance.now();
+	angle += 2 * Math.PI * +speed.value * (now - last) / 1000;
+	last = now;
+	if (!hasShape && sentBlank) { preview(new Uint8Array(N * N * N * 3)); return; }
+	const frame = hasShape ? render() : new Uint8Array(N * N * N * 3);
+	preview(frame);
+	if (ws && ws.readyState === 1) { sendFrame(frame); ws.sendCount(); }
+	sentBlank = !hasShape;
+}, 1000 / 30);
+
+function send() {                      // a shape changed: re-rasterise (rendering is continuous)
+	mask = Uint8Array.from(bitmap());
+	rgb = hexToRgb(color.value);
+	hasShape = mask.some(v => v);
+}
+let timer = null;
+function sendSoon() { if (!timer) timer = setTimeout(() => { timer = null; send(); }, 50); }
+
+function pos(e) {
+	const r = pad.getBoundingClientRect();
+	return [(e.clientX - r.left) / r.width * S, (e.clientY - r.top) / r.height * S];
+}
+pad.addEventListener('pointerdown', e => {
+	pad.setPointerCapture(e.pointerId);
+	current = [pos(e)];
+	redraw(); sendSoon();
+});
+pad.addEventListener('pointermove', e => {
+	if (!current) return;
+	current.push(pos(e));
+	redraw(); sendSoon();
+});
+const end = () => { if (current) { strokes.push(current); current = null; redraw(); send(); } };
+pad.addEventListener('pointerup', end);
+pad.addEventListener('pointercancel', end);
+
+document.getElementById('clear').onclick = () => { strokes = []; redraw(); send(); };
+document.getElementById('undo').onclick = () => { strokes.pop(); redraw(); send(); };
+const fillBtn = document.getElementById('fill');
+fillBtn.onclick = () => { fill = !fill; fillBtn.classList.toggle('on', fill); redraw(); send(); };
+for (const el of [color, speed, thickness]) el.oninput = () => { redraw(); sendSoon(); };
+
+redraw();
+</script>
+</body>
+</html>
